@@ -391,6 +391,10 @@ python -X utf8 tests/run_all.py realm      # 只跑名字里含 realm 的
 
 ## 七、版本更新记录 (Changelog)
 
+### Unreleased
+
+- 修复 Go 网关处理 Codex `/v1/responses` 时因不同命名空间的工具同名而返回 HTTP 400 的问题。网关为同名工具分配独立的上游名称，向客户端回传原始名称及命名空间，并接受 Codex 的顺序推理摘要选项。
+
 本版更新与完整历史版本请查阅 [**docs/CHANGELOG.md**](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/CHANGELOG.md)。
 
 ---

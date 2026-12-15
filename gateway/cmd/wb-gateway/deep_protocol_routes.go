@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-func protocolResponses(body, out, names protocolObject) ([]protocolObject, error) {
+func protocolResponses(body, out protocolObject, names *protocolToolNames) ([]protocolObject, error) {
 	if trunc := body["truncation"]; trunc != nil && trunc != "disabled" {
 		return nil, errProtocolField
 	}
@@ -148,8 +148,9 @@ func protocolResponses(body, out, names protocolObject) ([]protocolObject, error
 				}
 				args = protocolObject{"input": s}
 			}
-			name, ns := protocolResolveTool(chatString(item["name"]), names)
-			if item["namespace"] != nil && (chatString(item["namespace"]) == "" || names[name] != nil && item["namespace"] != ns) {
+			name, tool := names.resolve(chatString(item["name"]), chatString(item["namespace"]))
+			_, declared := names.byWire[name]
+			if item["namespace"] != nil && (chatString(item["namespace"]) == "" || declared && item["namespace"] != tool.namespace) {
 				return nil, errProtocolTool
 			}
 			call, err := protocolHistoryCall(id, name, args)
