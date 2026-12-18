@@ -197,6 +197,10 @@ python -X utf8 tests/run_all.py
 - 386 个套件：291 个 Python + 95 个 JS（`node` 须在 `PATH` 上）。
 - 完整版本更新历史请参阅 [**docs/CHANGELOG.md**](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/CHANGELOG.md)。
 
+### Unreleased
+
+- 修复小浣熊和 CodeArts 的 /v1/responses 接收 Codex 命名空间工具和自定义工具时返回 400 的问题。
+
 ---
 
 ## 六、致谢与免责声明
