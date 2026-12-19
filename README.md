@@ -189,6 +189,10 @@ docker compose logs --tail=50 wb-proxy
 
 ## 五、测试与更新日志
 
+### Unreleased
+
+- **Go 网关 / Go gateway**：识别 WorkBuddy `429 + 6004` 模型额度耗尽事件，按账号与逻辑模型持久化精确冷却时间，重启后恢复，并让用量面板展示仅有额度事件的冷却记录；同时兼容迁移旧版 `limit-events.jsonl`。 / Detect WorkBuddy `429 + 6004` model quota exhaustion, persist exact per-account and logical-model cooldowns, restore them after restart, expose cap-only cooldown rows in the usage panel, and migrate legacy `limit-events.jsonl` data.
+
 ```bash
 export PYTHONPATH=backend   # PowerShell: $env:PYTHONPATH = "backend"
 python -X utf8 tests/run_all.py

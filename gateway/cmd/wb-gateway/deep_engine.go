@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -67,15 +68,15 @@ type deepEngine struct {
 	cooldownMu   sync.Mutex
 	lastCooldown []byte
 
-	videos          deepVideoStore
-	store           *ledger.Store
-	pool            *dispatch.Pool
-	policy          atomic.Pointer[deepPolicy]
-	blocked         atomic.Bool
-	active          atomic.Int64
-	settled         atomic.Int64
-	standalone      bool
-	limitEventsPath string
+	videos                deepVideoStore
+	store                 *ledger.Store
+	pool                  *dispatch.Pool
+	policy                atomic.Pointer[deepPolicy]
+	blocked               atomic.Bool
+	active                atomic.Int64
+	settled               atomic.Int64
+	standalone            bool
+	legacyLimitEventsPath string
 }
 
 func openDeep(file, epoch string) (*deepEngine, error) {
@@ -83,10 +84,21 @@ func openDeep(file, epoch string) (*deepEngine, error) {
 	if err != nil {
 		return nil, errors.New("cannot open exclusive Go ledger")
 	}
-	d := &deepEngine{store: db, pool: dispatch.New(), limitEventsPath: filepath.Join(filepath.Dir(file), "limit-events.jsonl")}
+	legacyDir := filepath.Dir(file)
+	if info, statErr := os.Stat(file); statErr == nil && info.IsDir() {
+		legacyDir = file
+	}
+	d := &deepEngine{store: db, pool: dispatch.New(), legacyLimitEventsPath: filepath.Join(legacyDir, "limit-events.jsonl")}
+	if err := d.migrateLegacyLimitEvents(); err != nil {
+		db.Close()
+		return nil, errors.New("cannot migrate legacy gateway quota events")
+	}
 	states, err := db.States("cooldown")
 	if err == nil && states["pool"] != nil {
 		err = d.pool.RestoreCooldown(states["pool"])
+	}
+	if err == nil {
+		err = d.restoreCapCooldowns()
 	}
 	if err == nil {
 		err = restoreDeepVideo(d)
@@ -96,7 +108,87 @@ func openDeep(file, epoch string) (*deepEngine, error) {
 		return nil, errors.New("cannot load durable gateway state")
 	}
 	d.lastCooldown = states["pool"]
+	d.persistCooldown()
+	if d.blocked.Load() {
+		db.Close()
+		return nil, errors.New("cannot persist restored gateway quota state")
+	}
 	return d, nil
+}
+
+type upstreamCapEvent struct {
+	At      float64 `json:"at"`
+	Account string  `json:"account"`
+	Realm   string  `json:"realm"`
+	Model   string  `json:"model"`
+	Reset   float64 `json:"reset"`
+	Sample  float64 `json:"sample"`
+}
+
+func (d *deepEngine) migrateLegacyLimitEvents() error {
+	info, err := os.Lstat(d.legacyLimitEventsPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 64<<20 {
+		return errors.New("invalid legacy quota event sidecar")
+	}
+	raw, err := os.ReadFile(d.legacyLimitEventsPath)
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 || len(raw) > 64<<20 {
+		return errors.New("invalid legacy quota event sidecar")
+	}
+	if _, err = d.store.ImportAuxiliaryOnce("limit-events.jsonl", "v1", raw); err != nil {
+		return err
+	}
+	archive := d.legacyLimitEventsPath + ".bak"
+	if _, err := os.Lstat(archive); os.IsNotExist(err) {
+		// The SQLite import is already durable. If archival is interrupted, the
+		// transaction marker prevents duplicate imports on the next takeover.
+		_ = os.Rename(d.legacyLimitEventsPath, archive)
+	}
+	return nil
+}
+
+func (d *deepEngine) restoreCapCooldowns() error {
+	raw, err := d.store.ReadAuxiliary("limit-events.jsonl")
+	if err != nil {
+		return err
+	}
+	for _, line := range bytes.Split(raw, []byte{'\n'}) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var event upstreamCapEvent
+		if err := json.Unmarshal(line, &event); err != nil || event.Account == "" || event.Model == "" || event.Reset <= 0 {
+			continue
+		}
+		reset := time.Unix(0, int64(event.Reset*float64(time.Second))).UTC()
+		if reset.After(time.Now()) && reset.Before(time.Now().Add(7*24*time.Hour+time.Second)) {
+			d.pool.HoldUntil(event.Account, event.Model, reset)
+		}
+	}
+	return nil
+}
+
+func (d *deepEngine) recordUpstreamModelCap(account, realm, model, upstreamModel string, at, reset time.Time) {
+	if account == "" || model == "" || reset.IsZero() || !reset.After(at) || reset.After(at.Add(7*24*time.Hour)) {
+		return
+	}
+	if err := persistUpstreamModelCap(d.store, account, realm, model, upstreamModel, at, reset); err != nil {
+		// Keep this worker from selecting a credential whose durable cap record
+		// could not be committed. The database error itself is intentionally not
+		// logged because it may contain local filesystem details.
+		d.blocked.Store(true)
+		log.Printf("Go model-cap event persistence failed")
+	}
+	d.pool.HoldUntil(account, model, reset)
+	d.persistCooldown()
 }
 func (d *deepEngine) persistCooldown() {
 	d.cooldownMu.Lock()
@@ -657,6 +749,7 @@ func (g *gateway) deepRequest(w http.ResponseWriter, r *http.Request, routeName 
 				return
 			}
 			plan.EchoModel = requested
+			plan.LogicalModel = model
 			plan.Upstream.URL = a.URL
 			plan.Upstream.Proxy = a.Proxy
 			plan.Upstream.AccountUID = a.UID

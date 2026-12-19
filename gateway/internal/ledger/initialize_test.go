@@ -141,9 +141,12 @@ func TestInitializeEmptyPythonRoundTrip(t *testing.T) {
 import sys, json, pathlib
 sys.path.insert(0,sys.argv[1])
 import wb_ledger as ledger
+import wb_proxy as P
+import wb_accounts
 directory = pathlib.Path(sys.argv[2])
 state = ledger.validate(directory / ledger.NAME)
 db = ledger.Ledger(directory, lambda row: "cn")
+ledger.CURRENT = db
 `+code, root, dir)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
@@ -161,12 +164,33 @@ with db.connect() as cx:
 	s := open(t, dir, "go")
 	must(t, s.Begin("from-go"))
 	must(t, s.Commit("from-go", row()))
+	capEvent := []byte(`{"at":1700000000,"account":"mock-account","realm":"intl","model":"deepseek-v4.1-flash","reset":1700086400,"sample":0}` + "\n")
+	must(t, s.AppendAuxiliary("limit-events.jsonl", capEvent))
 	must(t, s.Close())
 	check(`
 assert state["rows"] == 1 and state["tokens"] == 7
 with db.open("rb",None) as src:
     event = json.loads(src.read())
 assert event["gateway_event_id"] == "from-go:0"
+with ledger.data_file(directory / "limit-events.jsonl", "r", encoding="utf8") as src:
+    cap = json.loads(src.readline())
+assert cap["account"] == "mock-account" and cap["model"] == "deepseek-v4.1-flash"
+P.USAGE_DIR = str(directory)
+P.LIMIT_EVENTS_FILE = str(directory / "limit-events.jsonl")
+P.ESTIMATE_DAILY_FILE = str(directory / "estimate-daily.json")
+with P._remaining_state_lock:
+    P._remaining_state.clear()
+    P._remaining_state.update({"events": [], "keys": set(), "usage": {}, "day": "",
+        "log": {"offset": 0, "key": None, "tail": b""},
+        "file": {"offset": 0, "key": None, "tail": b""}})
+with P._remaining_cache_lock:
+    P._remaining_cache.update({"at": 0.0, "built_at": 0.0, "data": None})
+remaining = P._remaining_payload(now=1700000001, accounts=[wb_accounts.Account({
+    "uid": "mock-account", "realm": "intl", "nickname": "mock"})])
+cap_row = next(row for row in remaining["rows"]
+               if row["uid"] == "mock-account" and row["model"] == "deepseek-v4.1-flash")
+assert cap_row["cooling"] is True and cap_row["remaining"] == 0
+assert cap_row["reset_at"] == 1700086400
 db.append(json.dumps(dict(at=1700000001, realm="cn", account="mock", key="k1",
                           model="test", total_tokens=3)).encode() + b"\n")
 assert ledger.validate(directory / ledger.NAME)["tokens"] == 10

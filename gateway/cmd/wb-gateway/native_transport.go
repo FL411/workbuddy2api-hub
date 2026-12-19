@@ -14,8 +14,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -23,27 +21,30 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"workbuddy2api-hub/wb-gateway/internal/ledger"
 )
 
 type nativePlan struct {
-	RequestID   string            `json:"request_id"`
-	Decision    string            `json:"decision"`
-	RouteKind   string            `json:"route_kind"`
-	LeaseID     string            `json:"lease_id"`
-	AttemptID   string            `json:"attempt_id"`
-	LeaseTTLMS  int               `json:"lease_ttl_ms"`
-	KeyID       string            `json:"key_id"`
-	Realm       string            `json:"realm"`
-	Model       string            `json:"model"`
-	BilledModel string            `json:"billed_model"`
-	EchoModel   string            `json:"echo_model"`
-	Effort      string            `json:"effort"`
-	Stream      bool              `json:"stream"`
-	Plan        map[string]any    `json:"plan"`
-	Upstream    upstreamPlan      `json:"upstream"`
-	Status      int               `json:"status"`
-	Headers     map[string]string `json:"headers"`
-	Body        json.RawMessage   `json:"body"`
+	RequestID    string            `json:"request_id"`
+	Decision     string            `json:"decision"`
+	RouteKind    string            `json:"route_kind"`
+	LeaseID      string            `json:"lease_id"`
+	AttemptID    string            `json:"attempt_id"`
+	LeaseTTLMS   int               `json:"lease_ttl_ms"`
+	KeyID        string            `json:"key_id"`
+	Realm        string            `json:"realm"`
+	Model        string            `json:"model"`
+	LogicalModel string            `json:"logical_model,omitempty"`
+	BilledModel  string            `json:"billed_model"`
+	EchoModel    string            `json:"echo_model"`
+	Effort       string            `json:"effort"`
+	Stream       bool              `json:"stream"`
+	Plan         map[string]any    `json:"plan"`
+	Upstream     upstreamPlan      `json:"upstream"`
+	Status       int               `json:"status"`
+	Headers      map[string]string `json:"headers"`
+	Body         json.RawMessage   `json:"body"`
 }
 
 type upstreamPlan struct {
@@ -422,25 +423,20 @@ func upstreamCapReset(detail []byte) (time.Time, bool) {
 	return parsed.UTC(), err == nil
 }
 
-func persistUpstreamModelCap(file, account, realm, model string, at, reset time.Time) error {
-	if file == "" || account == "" || model == "" || reset.IsZero() || !reset.After(at) || reset.After(at.Add(7*24*time.Hour)) {
+func persistUpstreamModelCap(store *ledger.Store, account, realm, model, upstreamModel string, at, reset time.Time) error {
+	if store == nil || account == "" || model == "" || reset.IsZero() || !reset.After(at) || reset.After(at.Add(7*24*time.Hour)) {
 		return errors.New("invalid upstream model cap")
 	}
-	raw, err := json.Marshal(map[string]any{"at": float64(at.UnixMilli()) / 1000, "account": account, "model": model, "realm": realm, "reset": float64(reset.UnixMilli()) / 1000, "sample": 0})
+	event := map[string]any{"at": float64(at.UnixMilli()) / 1000, "account": account, "model": model, "realm": realm, "reset": float64(reset.UnixMilli()) / 1000, "sample": 0}
+	if upstreamModel != "" && upstreamModel != model {
+		event["upstream_model"] = upstreamModel
+	}
+	raw, err := json.Marshal(event)
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = f.Write(raw)
-	return err
+	return store.AppendAuxiliary("limit-events.jsonl", raw)
 }
 
 func (g *gateway) attempt(parent context.Context, p nativePlan, emit func([]byte) error) (out attemptResult) {
@@ -544,9 +540,11 @@ func (g *gateway) attempt(parent context.Context, p nativePlan, emit func([]byte
 			}
 			if code == 6004 && res.StatusCode == http.StatusTooManyRequests && g.deep != nil {
 				if reset, ok := upstreamCapReset(detail); ok {
-					if capErr := persistUpstreamModelCap(g.deep.limitEventsPath, u.AccountUID, p.Realm, p.Model, started, reset); capErr != nil {
-						log.Printf("Go model-cap event persistence failed")
+					logicalModel := p.LogicalModel
+					if logicalModel == "" {
+						logicalModel = p.Model
 					}
+					g.deep.recordUpstreamModelCap(u.AccountUID, p.Realm, logicalModel, p.Model, started, reset)
 				}
 			}
 			out.kind = "unexpected_status"
